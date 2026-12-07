@@ -10,8 +10,7 @@
 # FlashInfer kernels as the .deb and .rpm packages. The wheel is pinned by version and by its PyPI SHA-256.
 #
 # The host needs the NVIDIA driver and the NVIDIA container toolkit; the image carries no driver. Every argument
-# after the image name goes to qix-serve, and QIX_ARGS adds flags without changing the command line
-# (docs/user/configuration.md).
+# after the image name goes to qix-serve, after the --host and --port the entrypoint sets.
 
 # ============================================================================
 # Stage 1: build the bundle at /opt/qix
@@ -51,9 +50,11 @@ RUN set -eu; \
 FROM ubuntu:noble-20261120.1@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 # Triton compiles a small C launcher for each kernel when it first loads it, so the runtime carries a C compiler.
-# ca-certificates lets huggingface_hub download a checkpoint over HTTPS.
+# qix-serve reads a Hugging Face checkpoint's config.json with curl to pick its serving profile, and ca-certificates
+# lets curl and huggingface_hub reach the hub over HTTPS.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         gcc \
         libc6-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -61,15 +62,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The bundle records its interpreter's absolute path, so it runs only from /opt/qix, where it was built.
 COPY --from=builder /opt/qix /opt/qix
 
-# QIX_HOST 0.0.0.0: the server is reached through the container's published port. qix has no authentication and no
-# TLS (docs/user/trusted-network.md): keep the port on a trusted network.
-# QIX_CACHE_DIR holds the start-up, FlashInfer, Triton and torch compile caches. Mount a volume there so a restart
+# XDG_CACHE_HOME holds the start-up, FlashInfer, Triton and torch compile caches. Mount a volume there so a restart
 # reuses them. HF_HOME is where checkpoints are downloaded; mount a volume there to keep them.
 ENV PATH="/opt/qix/venv/bin:/opt/qix/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    QIX_HOST=0.0.0.0 \
-    QIX_PORT=8000 \
-    QIX_CACHE_DIR=/var/cache/qix \
+    XDG_CACHE_HOME=/var/cache/qix \
     HF_HOME=/var/cache/huggingface
 
 # The container runs as root. Kubernetes inference pods that share a node's model cache through a hostPath volume
@@ -81,4 +78,7 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD ["/opt/qix/venv/bin/python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
 
-ENTRYPOINT ["/opt/qix/bin/qix-serve"]
+# --host 0.0.0.0: the server is reached through the container's published port. qix has no authentication and no
+# TLS (docs/user/trusted-network.md): keep the port on a trusted network. The 0.1.0 wheel reads no QIX_HOST or
+# QIX_PORT variable, so both are flags.
+ENTRYPOINT ["/opt/qix/bin/qix-serve", "--host", "0.0.0.0", "--port", "8000"]
