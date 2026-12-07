@@ -1,0 +1,111 @@
+# Container image: build deploy/container/Dockerfile and push it to the GitHub Container Registry of the repository
+# owner, ghcr.io/<owner>/qix.
+#
+# Tags pushed:
+#   sha-<12-char commit>   every build, so a pull request's image can be run before the merge
+#   pr-<number>            the latest build of a pull request
+#   <qix version>          a push to main, the version of the wheel the image is built from (the Dockerfile's
+#                          QIX_VERSION)
+#
+# A pull request from another repository builds the image without pushing it: its token cannot write packages.
+# The push uses the workflow's own GITHUB_TOKEN; no secret is stored.
+name: container
+
+on:
+  pull_request:
+    paths:
+      - "deploy/container/**"
+      - "deploy/packages/build-bundle.sh"
+      - "deploy/packages/jit-cache-version.py"
+      - "deploy/packages/qix-serve"
+      - ".github/workflows/container.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/container/**"
+      - "deploy/packages/build-bundle.sh"
+      - "deploy/packages/jit-cache-version.py"
+      - "deploy/packages/qix-serve"
+      - ".github/workflows/container.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: build and push the qix image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Free disk space
+        # torch and its CUDA libraries unpack to several GB, and the builder stage and the runtime stage each hold
+        # a copy. These preinstalled toolchains are unused here.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force >/dev/null
+          df -h /
+
+      - name: Image name and tags
+        id: meta
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qix"
+          version=$(sed -n 's/^ARG QIX_VERSION=//p' deploy/container/Dockerfile)
+          [ -n "$version" ] || { echo "::error::no ARG QIX_VERSION in deploy/container/Dockerfile"; exit 1; }
+          sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          tags="$image:sha-${sha:0:12}"
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            tags="$tags,$image:pr-${{ github.event.pull_request.number }}"
+          elif [ "${{ github.ref }}" = refs/heads/main ]; then
+            tags="$tags,$image:$version"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$sha" >> "$GITHUB_OUTPUT"
+          echo "image: $tags"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
+
+      - name: Log in to the GitHub Container Registry
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, and push unless the pull request comes from another repository
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: deploy
+          file: deploy/container/Dockerfile
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.description=qix-serve, the qix inference server, on NVIDIA GPUs
+
+      - name: The image runs qix-serve
+        if: env.PUSH == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tags }}"
+          tag="${tag%%,*}"
+          docker run --rm "$tag" --help > /dev/null
+          docker run --rm --entrypoint cat "$tag" /opt/qix/BUNDLE
